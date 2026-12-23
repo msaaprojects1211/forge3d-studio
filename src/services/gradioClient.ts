@@ -7,6 +7,59 @@ import type {
   QueueStatus,
 } from '../types';
 
+const GRADIO_CORS_HOST_RE =
+  /(^|\.)(hf\.space|huggingface\.co|gradio\.live|ngrok-free\.app|ngrok\.io|ngrok\.app)$/i;
+
+let gradioFetchPatched = false;
+const extraCorsOrigins = new Set<string>();
+
+/**
+ * Workaround for @gradio/client v1.19.x hardcoding `credentials: "include"` on cross-origin
+ * browser fetches. Public Hugging Face Spaces return `Access-Control-Allow-Origin: <origin>`
+ * WITHOUT `Access-Control-Allow-Credentials: true`, so browsers reject every preflight unless
+ * credentials mode is `"omit"`.
+ */
+function ensureCrossOriginGradioFetch(customOrigin?: string): void {
+  if (customOrigin) {
+    try {
+      extraCorsOrigins.add(new URL(customOrigin).origin);
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  if (gradioFetchPatched || typeof globalThis.fetch !== 'function') return;
+
+  const originalFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+    try {
+      const rawUrl =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      const parsed = new URL(rawUrl, globalThis.location?.href);
+      const isSameOrigin =
+        typeof globalThis.location !== 'undefined' && parsed.origin === globalThis.location.origin;
+      const isGradioHost =
+        GRADIO_CORS_HOST_RE.test(parsed.hostname) || extraCorsOrigins.has(parsed.origin);
+
+      if (!isSameOrigin && isGradioHost) {
+        const nextInit: RequestInit = { ...(init ?? {}) };
+        if (nextInit.credentials === 'include' || (!nextInit.credentials && input instanceof Request && input.credentials === 'include')) {
+          nextInit.credentials = 'omit';
+        }
+        return originalFetch(input, nextInit);
+      }
+    } catch {
+      // Fall through to normal fetch on URL parse failure
+    }
+    return originalFetch(input, init);
+  };
+
+  gradioFetchPatched = true;
+}
+
 export interface CloudGenerationResult {
   glbUrl: string;
   glbBlob?: Blob;
@@ -343,15 +396,19 @@ export async function generate3DOnCloud({
       elapsedSeconds: 0,
     });
 
-    const connectOpts: { hf_token?: `hf_${string}` } = {};
+    const connectOpts: { events: Array<'data' | 'status'>; hf_token?: `hf_${string}` } = {
+      events: ['data', 'status'],
+    };
     if (apiSettings.hfToken.trim().startsWith('hf_')) {
       connectOpts.hf_token = apiSettings.hfToken.trim() as `hf_${string}`;
     }
 
+    ensureCrossOriginGradioFetch(provider === 'custom' ? target : undefined);
+
     const client = await Client.connect(target, connectOpts);
     checkAbort();
 
-    const imageInput = await handle_file(imageFile);
+    const imageInput = handle_file(imageFile);
 
     let glbUrl: string | null = null;
     let objUrl: string | null = null;
